@@ -270,7 +270,7 @@ def run_forensic_expert(tr: pd.DataFrame, te: pd.DataFrame):
             op["nt"] = op["text"].map(norm)
             seen = set(tr["text"].map(norm)) | set(te["text"].map(norm))
             op = op[~op["nt"].isin(seen)].drop_duplicates("nt")
-            per = 120_000 // 18
+            per = 50_000 // 18
             parts = []
             rng = np.random.default_rng(42)
             for _, grp in op.groupby("model"):
@@ -328,31 +328,41 @@ def compute_prompt_clusters(te: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     if n <= 1:
         return np.zeros(n, dtype=np.int32), np.ones((n, n), dtype=np.float32)
 
-    # Try Qwen3-Embedding-8B if attached, else TF-IDF + SVD
+    # Try Qwen3-Embedding-8B in an isolated subprocess so 100% of GPU VRAM is freed afterwards
     emb_dir = find_model_dir(["qwen-3-embedding", "8b"])
     E = None
     if emb_dir is not None:
+        emb_out = "/kaggle/working/te_emb.npy"
+        if os.path.exists(emb_out):
+            os.remove(emb_out)
+        emb_code = f"""
+import os, numpy as np, pandas as pd, torch
+from transformers import AutoModel, AutoTokenizer
+if not torch.cuda.is_available():
+    raise RuntimeError("No CUDA")
+te = pd.read_csv({os.path.join(find_comp_dir(), "test.csv")!r}, dtype={{"id": str}})
+texts = te["text"].fillna("").tolist()
+tok = AutoTokenizer.from_pretrained({emb_dir!r}, local_files_only=True)
+mdl = AutoModel.from_pretrained({emb_dir!r}, local_files_only=True, torch_dtype=torch.float16, device_map="auto").eval()
+dev = next(mdl.parameters()).device
+vecs = []
+with torch.inference_mode():
+    for i in range(0, len(texts), 16):
+        batch = texts[i:i + 16]
+        enc = tok(batch, padding=True, truncation=True, max_length=512, return_tensors="pt").to(dev)
+        hs = mdl(**enc, use_cache=False).last_hidden_state
+        idx = enc["attention_mask"].sum(dim=1) - 1
+        v = hs[torch.arange(len(batch), device=dev), idx].float()
+        v = torch.nn.functional.normalize(v, dim=-1).cpu().numpy()
+        vecs.append(v)
+np.save({emb_out!r}, np.vstack(vecs).astype(np.float32))
+"""
         try:
-            import torch
-            from transformers import AutoModel, AutoTokenizer
-            if torch.cuda.is_available():
-                print(f"  Using Qwen3-Embedding-8B from {emb_dir}", flush=True)
-                tok = AutoTokenizer.from_pretrained(emb_dir, local_files_only=True)
-                mdl = AutoModel.from_pretrained(emb_dir, local_files_only=True, torch_dtype=torch.float16, device_map="auto").eval()
-                dev = next(mdl.parameters()).device
-                vecs = []
-                with torch.inference_mode():
-                    for i in range(0, n, 16):
-                        batch = te_texts[i:i + 16]
-                        enc = tok(batch, padding=True, truncation=True, max_length=512, return_tensors="pt").to(dev)
-                        hs = mdl(**enc, use_cache=False).last_hidden_state
-                        idx = enc["attention_mask"].sum(dim=1) - 1
-                        v = hs[torch.arange(len(batch), device=dev), idx].float()
-                        v = torch.nn.functional.normalize(v, dim=-1).cpu().numpy()
-                        vecs.append(v)
-                E = np.vstack(vecs).astype(np.float32)
-                del mdl, tok
-                torch.cuda.empty_cache()
+            print(f"  Using Qwen3-Embedding-8B (isolated subprocess) from {emb_dir}", flush=True)
+            rc = subprocess.run([sys.executable, "-c", emb_code], timeout=1800).returncode
+            if rc == 0 and os.path.exists(emb_out):
+                E = np.load(emb_out)
+                os.remove(emb_out)
         except Exception as e:
             print(f"  Qwen3-Embedding-8B failed ({e}), falling back to TF-IDF+SVD", flush=True)
             E = None

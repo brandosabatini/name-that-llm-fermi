@@ -398,6 +398,9 @@ def run_gpu_readers(comp_dir: str, te: pd.DataFrame, groups: np.ndarray) -> dict
     except Exception:
         return {}
 
+    # Remove incompatible preinstalled torchao 0.10.0 so transformers/peft load cleanly (works offline)
+    subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "torchao"], check=False)
+
     # Stage infer_lora.py and run selected fast, high-accuracy readers
     work_dir = "/kaggle/working"
     os.makedirs(work_dir, exist_ok=True)
